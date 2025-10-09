@@ -8,9 +8,11 @@ import {
   TextInput,
   Modal,
   Pressable,
-  Dimensions,
   Animated,
   RefreshControl,
+  Platform,
+  useWindowDimensions,
+  Keyboard,
 } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
@@ -27,11 +29,8 @@ import {
 import CategoryNav from '../components/CategoryNav';
 import ProductItem from '../components/ProductItem';
 
-const SCREEN_W = Dimensions.get('window').width;
-const BANNER_WIDTH = SCREEN_W - 24;
-
 // Config
-const EXTRA_HEADER_PAD = 2;           // 1 or 2 for header extra padding
+const EXTRA_HEADER_PAD = 2; // 1 or 2 for header extra padding
 const BASE_HEADER_H = 64;
 const HEADER_H = BASE_HEADER_H + EXTRA_HEADER_PAD;
 const SEARCH_H = 52;
@@ -39,6 +38,32 @@ const CATS_H = 52;
 
 export default function HomeScreen({ navigation }) {
   const insets = useSafeAreaInsets();
+  const { width: winW } = useWindowDimensions();
+
+  // Responsive content width (prevents over-stretch on web/tablet)
+  const CONTENT_MAX_W = Platform.select({ web: 1120, default: 980 });
+  const contentW = Math.min(winW, CONTENT_MAX_W);
+
+  // Android 3-button navbar safe gap (when insets.bottom is 0)
+  const bottomNavFallback = Platform.OS === 'android' && insets.bottom === 0 ? 24 : 0;
+  const bottomSafeGap = insets.bottom + bottomNavFallback;
+
+  // Dynamic banner width
+  const bannerWidth = contentW - 24;
+
+  // Responsive columns
+  const numCols = useMemo(() => {
+    if (contentW >= 1024) return 4;
+    if (contentW >= 768) return 3;
+    return 2;
+  }, [contentW]);
+
+  // Calculate product card width (keeps your existing paddings)
+  const containerPad = 8; // outer product container
+  const rowPad = 4;       // inner row horizontal pad
+  const availableW = contentW - (containerPad * 2) - (rowPad * 2);
+  const cardW = Math.floor(availableW / numCols);
+
   const { token } = useContext(AuthContext);
   const cartCtx = useContext(CartCountContext);
   const addressCtx = useContext(AddressContext);
@@ -88,7 +113,6 @@ export default function HomeScreen({ navigation }) {
     }
   };
 
-  // Use native driver + listener for best performance
   const onScrollDir = useCallback((e) => {
     const y = e.nativeEvent.contentOffset.y || 0;
     const HIDE_AFTER = 90;
@@ -172,17 +196,17 @@ export default function HomeScreen({ navigation }) {
         try {
           bannerRef.current?.scrollToIndex({ index: next, animated: true });
         } catch {
-          bannerRef.current?.scrollToOffset({ offset: next * BANNER_WIDTH, animated: true });
+          bannerRef.current?.scrollToOffset({ offset: next * bannerWidth, animated: true });
         }
         return next;
       });
     }, 5000);
     return () => clearInterval(id);
-  }, [banners.length]);
+  }, [banners.length, bannerWidth]);
 
   const onBannerMomentumEnd = (e) => {
     const x = e.nativeEvent.contentOffset.x || 0;
-    setBannerIndex(Math.round(x / BANNER_WIDTH));
+    setBannerIndex(Math.round(x / bannerWidth));
   };
 
   const filtered = useMemo(() => {
@@ -205,22 +229,25 @@ export default function HomeScreen({ navigation }) {
     } catch {}
   };
 
-  // Build two-column rows
+  // Build N-column rows
   const rows = useMemo(() => {
     const arr = [];
-    for (let i = 0; i < filtered.length; i += 2) {
-      arr.push(filtered.slice(i, i + 2));
+    for (let i = 0; i < filtered.length; i += numCols) {
+      arr.push(filtered.slice(i, i + numCols));
     }
     return arr;
-  }, [filtered]);
+  }, [filtered, numCols]);
 
   // Sticky block (Search + Category) directly under header, no gap
   const StickyBlock = (
     <View
-      style={[styles.stickyBlock, { paddingTop: 0 }]} // ensure zero gap
+      style={[
+        styles.stickyBlock,
+        { paddingTop: 0, alignSelf: 'center', width: '100%', maxWidth: CONTENT_MAX_W },
+      ]}
       onLayout={(e) => setFixedBlockHeight(e.nativeEvent.layout.height)}
     >
-      <View style={[styles.searchRow, { marginTop: 0 }]}>  {/* no margin above */}
+      <View style={[styles.searchRow, { marginTop: 0 }]}>
         <Ionicons name="search-outline" size={18} color={Colors.muted} />
         <TextInput
           placeholder="Search for groceries, snacks..."
@@ -252,7 +279,10 @@ export default function HomeScreen({ navigation }) {
       <View style={[styles.topFiller, { height: topFillerH }]} />
 
       <Animated.ScrollView
-        contentContainerStyle={{ paddingBottom: 24 + insets.bottom }}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingBottom: 24 + bottomSafeGap + (showFloatingCart ? 56 : 0),
+        }}
         stickyHeaderIndices={[1]} // 0: brand header, 1: sticky block
         onScroll={onScroll}
         scrollEventThrottle={16}
@@ -284,7 +314,15 @@ export default function HomeScreen({ navigation }) {
         {StickyBlock}
 
         {/* 2) Banners */}
-        <View style={{ paddingHorizontal: 12, marginTop: 8 }}>
+        <View
+          style={{
+            paddingHorizontal: 12,
+            marginTop: 8,
+            alignSelf: 'center',
+            width: '100%',
+            maxWidth: CONTENT_MAX_W,
+          }}
+        >
           <Animated.FlatList
             ref={bannerRef}
             data={banners}
@@ -294,15 +332,15 @@ export default function HomeScreen({ navigation }) {
             snapToAlignment="start"
             decelerationRate="fast"
             pagingEnabled
-            snapToInterval={BANNER_WIDTH}
+            snapToInterval={bannerWidth}
             onMomentumScrollEnd={onBannerMomentumEnd}
             getItemLayout={(_, index) => ({
-              length: BANNER_WIDTH,
-              offset: BANNER_WIDTH * index,
+              length: bannerWidth,
+              offset: bannerWidth * index,
               index,
             })}
             renderItem={({ item }) => (
-              <View style={styles.bannerCard}>
+              <View style={[styles.bannerCard, { width: bannerWidth }]}>
                 <Image
                   source={{ uri: item.image_url }}
                   style={styles.bannerImage}
@@ -319,7 +357,7 @@ export default function HomeScreen({ navigation }) {
               </View>
             )}
             ListEmptyComponent={
-              <View style={[styles.bannerCard, styles.bannerEmpty]}>
+              <View style={[styles.bannerCard, styles.bannerEmpty, { width: bannerWidth }]}>
                 <Text style={{ color: Colors.muted }}>No banners</Text>
               </View>
             }
@@ -334,69 +372,87 @@ export default function HomeScreen({ navigation }) {
         </View>
 
         {/* 3) Section header */}
-        <View style={styles.sectionHeader}>
+        <View
+          style={[
+            styles.sectionHeader,
+            { alignSelf: 'center', width: '100%', maxWidth: CONTENT_MAX_W },
+          ]}
+        >
           <Text style={styles.sectionTitle}>Popular Items</Text>
           <TouchableOpacity onPress={() => { setSelectedCat(null); setQ(''); }}>
             <Text style={styles.viewAll}>View All</Text>
           </TouchableOpacity>
         </View>
 
-        {/* 4) Two-column grid */}
-        <View style={{ paddingHorizontal: 8 }}>
+        {/* 4) Responsive grid */}
+        <View
+          style={{
+            paddingHorizontal: containerPad,
+            alignSelf: 'center',
+            width: '100%',
+            maxWidth: CONTENT_MAX_W,
+          }}
+        >
           {rows.length === 0 ? (
             <Text style={styles.empty}>No products found.</Text>
           ) : (
             rows.map((row, idx) => (
-              <View key={`row-${idx}`} style={styles.rowWrap}>
-                <ProductItem product={row[0]} onAdd={onAdd} />
-                {row[1] ? (
-                  <ProductItem product={row[1]} onAdd={onAdd} />
-                ) : (
-                  <View style={{ width: (SCREEN_W - 36) / 2 }} />
-                )}
+              <View key={`row-${idx}`} style={[styles.rowWrap, { paddingHorizontal: rowPad }]}>
+                {row.map((item, jdx) => (
+                  <View key={`item-${idx}-${jdx}`} style={{ width: cardW }}>
+                    <ProductItem product={item} onAdd={onAdd} />
+                  </View>
+                ))}
+                {/* Fillers to keep last row aligned */}
+                {row.length < numCols &&
+                  Array.from({ length: numCols - row.length }).map((_, k) => (
+                    <View key={`spacer-${idx}-${k}`} style={{ width: cardW }} />
+                  ))}
               </View>
             ))
           )}
         </View>
       </Animated.ScrollView>
 
-      {/* Address picker */}
-      <Modal visible={addrModal} transparent animationType="slide">
-        <Pressable style={styles.modalBackdrop} onPress={() => setAddrModal(false)} />
-        <View style={styles.modalCard}>
-          <Text style={styles.modalTitle}>Select Address</Text>
-          {(addresses || []).map((a) => (
-            <TouchableOpacity
-              key={a.id}
-              style={[
-                styles.addrRow,
-                addressCtx.activeAddressId === a.id && { borderColor: Colors.primary },
-              ]}
-              onPress={async () => { await addressCtx.setActiveAddress(a); }}
-            >
-              <Text style={{ color: Colors.text }}>{a.address_text}</Text>
-            </TouchableOpacity>
-          ))}
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-            <TouchableOpacity
-              onPress={() => {
-                setAddrModal(false);
-                navigation.navigate('AddAddress');
-              }}
-            >
-              <Text style={{ color: Colors.primary }}>+ Add new address</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.closeBtn} onPress={() => setAddrModal(false)}>
-              <Text style={{ color: '#fff', fontWeight: '700' }}>Done</Text>
-            </TouchableOpacity>
+      {/* Address picker as bottom sheet, safe above nav bar */}
+      <Modal visible={addrModal} transparent animationType="slide" onRequestClose={() => setAddrModal(false)}>
+        <View style={styles.modalRoot}>
+          <Pressable style={styles.modalBackdrop} onPress={() => setAddrModal(false)} />
+          <View style={[styles.modalCard, { paddingBottom: 12 + bottomSafeGap }]}>
+            <Text style={styles.modalTitle}>Select Address</Text>
+            {(addresses || []).map((a) => (
+              <TouchableOpacity
+                key={a.id}
+                style={[
+                  styles.addrRow,
+                  addressCtx.activeAddressId === a.id && { borderColor: Colors.primary },
+                ]}
+                onPress={async () => { await addressCtx.setActiveAddress(a); }}
+              >
+                <Text style={{ color: Colors.text }}>{a.address_text}</Text>
+              </TouchableOpacity>
+            ))}
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+              <TouchableOpacity
+                onPress={() => {
+                  setAddrModal(false);
+                  navigation.navigate('AddAddress');
+                }}
+              >
+                <Text style={{ color: Colors.primary }}>+ Add new address</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.closeBtn} onPress={() => setAddrModal(false)}>
+                <Text style={{ color: '#fff', fontWeight: '700' }}>Done</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
       </Modal>
 
-      {/* Floating cart while tab is hidden */}
-      {tabHiddenRef.current && (
+      {/* Floating cart while tab is hidden; keep above Android nav bar */}
+      {showFloatingCart && (
         <TouchableOpacity
-          style={[styles.fab, { bottom: 20 + insets.bottom }]}
+          style={[styles.fab, { bottom: 20 + bottomSafeGap }]}
           onPress={() => navigation.navigate('Cart')}
           activeOpacity={0.9}
         >
@@ -452,7 +508,6 @@ const styles = StyleSheet.create({
 
   // Banners
   bannerCard: {
-    width: BANNER_WIDTH,
     height: 160,
     borderRadius: 16,
     overflow: 'hidden',
@@ -481,9 +536,16 @@ const styles = StyleSheet.create({
   rowWrap: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 12, paddingHorizontal: 4 },
   empty: { textAlign: 'center', color: Colors.muted, marginTop: 24, marginBottom: 16 },
 
-  // Address modal
-  modalBackdrop: { flex: 1, backgroundColor: '#00000055' },
-  modalCard: { backgroundColor: '#fff', padding: 16, borderTopLeftRadius: 12, borderTopRightRadius: 12, maxHeight: '70%' },
+  // Modal root/bottom-sheet
+  modalRoot: { flex: 1, justifyContent: 'flex-end' },
+  modalBackdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: '#00000055' },
+  modalCard: {
+    backgroundColor: '#fff',
+    padding: 16,
+    borderTopLeftRadius: 12,
+    borderTopRightRadius: 12,
+    maxHeight: '70%',
+  },
   modalTitle: { fontSize: 16, fontWeight: '700', marginBottom: 10 },
   addrRow: { borderWidth: 1, borderColor: Colors.border, padding: 10, borderRadius: 10, marginBottom: 8 },
   closeBtn: { backgroundColor: Colors.primary, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8 },

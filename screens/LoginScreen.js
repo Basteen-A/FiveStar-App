@@ -1,5 +1,5 @@
 // screens/LoginScreen.js
-import React, { useContext, useRef, useState } from 'react';
+import React, { useContext, useRef, useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,8 @@ import {
   Alert,
   ActivityIndicator,
   Pressable,
+  ScrollView,
+  Keyboard,
 } from 'react-native';
 import { AuthContext, Colors, api } from '../config/config';
 
@@ -40,9 +42,22 @@ export default function LoginScreen() {
   const [errors, setErrors] = useState({});
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false); // hide submit when keyboard is open
 
   const passwordRef = useRef(null);
   const confirmRef = useRef(null);
+
+  // Detect keyboard (mobile)
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hideSub = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -128,134 +143,163 @@ export default function LoginScreen() {
   };
 
   return (
-    <KeyboardAvoidingView behavior={Platform.select({ ios: 'padding' })} style={styles.container}>
-      <Text style={styles.title}>FIVE STAR MINI MARKET</Text>
-      <View style={styles.card}>
-        <Text style={styles.heading}>
-          {mode === 'login' ? 'Welcome Back' : 'Create Your Account'}
-        </Text>
-        <Text style={styles.subheading}>
-          {mode === 'login'
-            ? 'Log in with your email to continue shopping and managing your orders.'
-            : 'Sign up with your email. Your username will be generated from your email.'}
-        </Text>
+    <KeyboardAvoidingView
+      behavior={Platform.select({ ios: 'padding' })}
+      style={styles.container}
+    >
+      <ScrollView
+        contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}
+        keyboardShouldPersistTaps="handled"
+      >
+        <Text style={styles.title}>FIVE STAR MINI MARKET</Text>
 
-        {/* Email */}
-        <View style={styles.inputGroup}>
-          <TextInput
-            placeholder="Email"
-            value={email}
-            onChangeText={(v) => {
-              setEmail(v);
-              if (errors.email) setErrors({ ...errors, email: undefined });
-            }}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="next"
-            onSubmitEditing={() => passwordRef.current?.focus()}
-            style={[styles.input, errors.email && styles.inputError]}
-          />
-          {errors.email ? <Text style={styles.errorText}>{errors.email}</Text> : null}
-        </View>
+        <View
+          style={[
+            styles.card,
+            // Responsive width on web without changing your existing styles
+            Platform.OS === 'web' && { maxWidth: 480, alignSelf: 'center', width: '100%' },
+          ]}
+        >
+          <Text style={styles.heading}>
+            {mode === 'login' ? 'Welcome Back' : 'Create Your Account'}
+          </Text>
+          <Text style={styles.subheading}>
+            {mode === 'login'
+              ? 'Log in with your email to continue shopping and managing your orders.'
+              : 'Sign up with your email. Your username will be generated from your email.'}
+          </Text>
 
-        {/* Password */}
-        <View style={styles.inputGroup}>
-          <View style={styles.passwordWrapper}>
+          {/* Email */}
+          <View style={styles.inputGroup}>
             <TextInput
-              ref={passwordRef}
-              placeholder="Password"
-              secureTextEntry={!showPassword}
-              value={password}
+              placeholder="Email"
+              value={email}
               onChangeText={(v) => {
-                setPassword(v);
-                if (errors.password) setErrors({ ...errors, password: undefined });
+                setEmail(v);
+                if (errors.email) setErrors({ ...errors, email: undefined });
               }}
-              style={[styles.input, styles.inputWithToggle, errors.password && styles.inputError]}
-              returnKeyType={mode === 'signup' ? 'next' : 'done'}
-              onSubmitEditing={() => (mode === 'signup' ? confirmRef.current?.focus() : onSubmit())}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="next"
+              onSubmitEditing={() => passwordRef.current?.focus()}
+              style={[styles.input, errors.email && styles.inputError]}
             />
-            <Pressable onPress={() => setShowPassword((s) => !s)} style={styles.toggle}>
-              <Text style={styles.toggleText}>{showPassword ? 'Hide' : 'Show'}</Text>
-            </Pressable>
+            {errors.email ? <Text style={styles.errorText}>{errors.email}</Text> : null}
           </View>
-          {errors.password ? <Text style={styles.errorText}>{errors.password}</Text> : null}
 
-          {/* Forgot password (login only) */}
-          {mode === 'login' && (
+          {/* Password */}
+          <View style={styles.inputGroup}>
+            <View style={styles.passwordWrapper}>
+              <TextInput
+                ref={passwordRef}
+                placeholder="Password"
+                secureTextEntry={!showPassword}
+                value={password}
+                onChangeText={(v) => {
+                  setPassword(v);
+                  if (errors.password) setErrors({ ...errors, password: undefined });
+                }}
+                style={[styles.input, styles.inputWithToggle, errors.password && styles.inputError]}
+                returnKeyType={mode === 'signup' ? 'next' : 'done'}
+                onSubmitEditing={() =>
+                  mode === 'signup' ? confirmRef.current?.focus() : onSubmit()
+                }
+              />
+              <Pressable onPress={() => setShowPassword((s) => !s)} style={styles.toggle}>
+                <Text style={styles.toggleText}>{showPassword ? 'Hide' : 'Show'}</Text>
+              </Pressable>
+            </View>
+            {errors.password ? <Text style={styles.errorText}>{errors.password}</Text> : null}
+
+            {/* Forgot password (login only) */}
+            {mode === 'login' && (
+              <TouchableOpacity
+                onPress={onForgotPassword}
+                disabled={resetSending || pending}
+                style={{ alignSelf: 'flex-end', marginTop: 8 }}
+              >
+                {resetSending ? (
+                  <ActivityIndicator size="small" color={Colors.muted} />
+                ) : (
+                  <Text style={{ color: Colors.primary, fontWeight: '700' }}>
+                    Forgot password?
+                  </Text>
+                )}
+              </TouchableOpacity>
+            )}
+
+            {mode === 'signup' && <Text style={styles.hint}>Use at least 8 characters.</Text>}
+          </View>
+
+          {/* Confirm password (signup only) */}
+          {mode === 'signup' && (
+            <View style={styles.inputGroup}>
+              <View style={styles.passwordWrapper}>
+                <TextInput
+                  ref={confirmRef}
+                  placeholder="Confirm password"
+                  secureTextEntry={!showConfirmPassword}
+                  value={confirmPassword}
+                  onChangeText={(v) => {
+                    setConfirmPassword(v);
+                    if (errors.confirmPassword)
+                      setErrors({ ...errors, confirmPassword: undefined });
+                  }}
+                  style={[
+                    styles.input,
+                    styles.inputWithToggle,
+                    errors.confirmPassword && styles.inputError,
+                  ]}
+                  returnKeyType="done"
+                  onSubmitEditing={onSubmit}
+                />
+                <Pressable
+                  onPress={() => setShowConfirmPassword((s) => !s)}
+                  style={styles.toggle}
+                >
+                  <Text style={styles.toggleText}>
+                    {showConfirmPassword ? 'Hide' : 'Show'}
+                  </Text>
+                </Pressable>
+              </View>
+              {errors.confirmPassword ? (
+                <Text style={styles.errorText}>{errors.confirmPassword}</Text>
+              ) : null}
+            </View>
+          )}
+
+          {/* Submit (hidden when keyboard is open on mobile) */}
+          {!keyboardVisible && (
             <TouchableOpacity
-              onPress={onForgotPassword}
-              disabled={resetSending || pending}
-              style={{ alignSelf: 'flex-end', marginTop: 8 }}
+              style={[styles.button, (pending || resetSending) && { opacity: 0.7 }]}
+              onPress={onSubmit}
+              disabled={pending || resetSending}
             >
-              {resetSending ? (
-                <ActivityIndicator size="small" color={Colors.muted} />
+              {pending ? (
+                <ActivityIndicator color="#fff" />
               ) : (
-                <Text style={{ color: Colors.primary, fontWeight: '700' }}>Forgot password?</Text>
+                <Text style={styles.buttonText}>
+                  {mode === 'login' ? 'Login' : 'Sign Up'}
+                </Text>
               )}
             </TouchableOpacity>
           )}
 
-          {mode === 'signup' && (
-            <Text style={styles.hint}>Use at least 8 characters.</Text>
-          )}
+          {/* Switch mode */}
+          <TouchableOpacity onPress={switchMode} disabled={pending || resetSending}>
+            <Text style={styles.switch}>
+              {mode === 'login'
+                ? "Don't have an account? Sign up"
+                : 'Already have an account? Login'}
+            </Text>
+          </TouchableOpacity>
         </View>
 
-        {/* Confirm password (signup only) */}
-        {mode === 'signup' && (
-          <View style={styles.inputGroup}>
-            <View style={styles.passwordWrapper}>
-              <TextInput
-                ref={confirmRef}
-                placeholder="Confirm password"
-                secureTextEntry={!showConfirmPassword}
-                value={confirmPassword}
-                onChangeText={(v) => {
-                  setConfirmPassword(v);
-                  if (errors.confirmPassword) setErrors({ ...errors, confirmPassword: undefined });
-                }}
-                style={[
-                  styles.input,
-                  styles.inputWithToggle,
-                  errors.confirmPassword && styles.inputError,
-                ]}
-                returnKeyType="done"
-                onSubmitEditing={onSubmit}
-              />
-              <Pressable onPress={() => setShowConfirmPassword((s) => !s)} style={styles.toggle}>
-                <Text style={styles.toggleText}>{showConfirmPassword ? 'Hide' : 'Show'}</Text>
-              </Pressable>
-            </View>
-            {errors.confirmPassword ? (
-              <Text style={styles.errorText}>{errors.confirmPassword}</Text>
-            ) : null}
-          </View>
-        )}
-
-        {/* Submit */}
-        <TouchableOpacity
-          style={[styles.button, (pending || resetSending) && { opacity: 0.7 }]}
-          onPress={onSubmit}
-          disabled={pending || resetSending}
-        >
-          {pending ? (
-            <ActivityIndicator color="#fff" />
-          ) : (
-            <Text style={styles.buttonText}>{mode === 'login' ? 'Login' : 'Sign Up'}</Text>
-          )}
-        </TouchableOpacity>
-
-        {/* Switch mode */}
-        <TouchableOpacity onPress={switchMode} disabled={pending || resetSending}>
-          <Text style={styles.switch}>
-            {mode === 'login'
-              ? "Don't have an account? Sign up"
-              : 'Already have an account? Login'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      <Text style={styles.legal}>By continuing, you agree to our Terms & Privacy Policy.</Text>
+        <Text style={styles.legal}>
+          By continuing, you agree to our Terms & Privacy Policy.
+        </Text>
+      </ScrollView>
     </KeyboardAvoidingView>
   );
 }
