@@ -1,9 +1,17 @@
 // screens/OrderHistoryScreen.js
-import React from 'react';
-import { View, Text, FlatList, StyleSheet, TouchableOpacity } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  FlatList,
+  TouchableOpacity,
+  RefreshControl,
+  TextInput,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { Colors, api, authHeader, formatPrice } from '../config/config';
 import { useFocusEffect } from '@react-navigation/native';
-import { Ionicons } from '@expo/vector-icons';
 
 const AUTO_REFRESH_MS = 8000;
 
@@ -16,41 +24,45 @@ const STATUS_MESSAGES = {
 };
 
 export default function OrderHistoryScreen() {
-  const [orders, setOrders] = React.useState([]);
+  const [orders, setOrders] = useState([]);
+  const [refreshing, setRefreshing] = useState(false);
 
-  // Local in-app notifications for status updates
-  // Each item: { id, orderId, status, createdAt, items, message, read, expanded }
-  const [notifications, setNotifications] = React.useState([]);
-  const [trayOpen, setTrayOpen] = React.useState(false);
-  const unreadCount = React.useMemo(
+  // Status update notifications (WhatsApp-style tray like admin bell)
+  // Each item: { id, orderId, createdAt, items, message, read, expanded }
+  const [notifications, setNotifications] = useState([]);
+  const [trayOpen, setTrayOpen] = useState(false);
+  const unreadCount = useMemo(
     () => notifications.filter((n) => !n.read).length,
     [notifications]
   );
 
-  const prevStatusRef = React.useRef(new Map());
-  const firstLoadRef = React.useRef(true);
-  const timerRef = React.useRef(null);
+  // Track previous statuses to detect updates
+  const prevStatusRef = useRef(new Map());
+  const firstLoadRef = useRef(true);
+  const timerRef = useRef(null);
 
-  const addUpdateNotification = (o, prevStatus, newStatus) => {
-    const msg = STATUS_MESSAGES[newStatus] || `Status updated: ${newStatus}`;
-    const createdAt = new Date().toISOString();
-    setNotifications((prev) => [
-      {
-        id: `upd-${o.id}-${Date.now()}`,
-        orderId: o.id,
-        status: newStatus,
-        createdAt,
-        items: o.items || [],
-        message: msg,
-        read: false,
-        expanded: false,
-      },
-      ...prev,
-    ]);
+  // Date filters
+  const [range, setRange] = useState('all'); // 'all' | 'today' | '7d' | 'month' | 'custom'
+  const [from, setFrom] = useState(''); // YYYY-MM-DD
+  const [to, setTo] = useState('');   // YYYY-MM-DD
+
+  const addStatusNotifications = (updated) => {
+    if (!updated?.length) return;
+    const shaped = updated.map((o) => ({
+      id: `upd-${o.id}-${Date.now()}`,
+      orderId: o.id,
+      createdAt: new Date().toISOString(),
+      items: o.items || [],
+      message: STATUS_MESSAGES[o.status] || `Status updated: ${o.status}`,
+      read: false,
+      expanded: false,
+    }));
+    setNotifications((prev) => [...shaped, ...prev]);
     setTrayOpen(true);
   };
 
-  const load = React.useCallback(async () => {
+  const load = useCallback(async () => {
+    setRefreshing(true);
     try {
       const { data } = await api.get('/orders/history', await authHeader());
       const list = data || [];
@@ -58,29 +70,35 @@ export default function OrderHistoryScreen() {
 
       // Detect status changes after first load
       const nextMap = new Map();
-      for (const o of list) {
-        nextMap.set(o.id, o.status);
-      }
+      for (const o of list) nextMap.set(o.id, o.status);
 
       if (!firstLoadRef.current) {
-        for (const o of list) {
-          const prevStatus = prevStatusRef.current.get(o.id);
-          if (prevStatus && prevStatus !== o.status) {
-            addUpdateNotification(o, prevStatus, o.status);
-          }
-        }
+        const changed = list.filter((o) => {
+          const prev = prevStatusRef.current.get(o.id);
+          return prev && prev !== o.status;
+        });
+        if (changed.length) addStatusNotifications(changed);
       } else {
         firstLoadRef.current = false;
       }
-
       prevStatusRef.current = nextMap;
-    } catch {}
+    } catch (e) {
+      // silent
+    } finally {
+      setRefreshing(false);
+    }
   }, []);
 
+  useEffect(() => {
+    load();
+  }, [load]);
+
   useFocusEffect(
-    React.useCallback(() => {
-      load();
-      timerRef.current = setInterval(load, AUTO_REFRESH_MS);
+    useCallback(() => {
+      // Start polling when screen is focused
+      timerRef.current = setInterval(() => {
+        load();
+      }, AUTO_REFRESH_MS);
       return () => {
         clearInterval(timerRef.current);
         timerRef.current = null;
@@ -88,9 +106,137 @@ export default function OrderHistoryScreen() {
     }, [load])
   );
 
+  // Helpers: date filtering and grouping (like admin)
+  const ymd = (d) => {
+    const dt = new Date(d);
+    const yyyy = dt.getFullYear();
+    const mm = String(dt.getMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  };
+
+  const parseYmd = (s) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    const [y, m, d] = s.split('-').map((n) => parseInt(n, 10));
+    const dt = new Date(y, m - 1, d, 0, 0, 0, 0);
+    return isNaN(dt.getTime()) ? null : dt;
+  };
+
+  const getRangeDates = useMemo(() => {
+    const now = new Date();
+    const todayStr = ymd(now);
+    const startOfToday = parseYmd(todayStr);
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    if (range === 'today') {
+      return { start: startOfToday, end: new Date(startOfToday.getFullYear(), startOfToday.getMonth(), startOfToday.getDate(), 23, 59, 59, 999) };
+    }
+    if (range === '7d') {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
+      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      return { start, end };
+    }
+    if (range === 'month') {
+      const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+      return { start: startOfMonth, end };
+    }
+    if (range === 'custom') {
+      const s = parseYmd(from);
+      const e = parseYmd(to);
+      if (s && e) {
+        const end = new Date(e.getFullYear(), e.getMonth(), e.getDate(), 23, 59, 59, 999);
+        return { start: s, end };
+      }
+      return { start: null, end: null };
+    }
+    return { start: null, end: null };
+  }, [range, from, to]);
+
+  const filtered = useMemo(() => {
+    const { start, end } = getRangeDates;
+    let arr = orders.slice().sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    if (start && end) {
+      arr = arr.filter((o) => {
+        const t = new Date(o.created_at).getTime();
+        return t >= start.getTime() && t <= end.getTime();
+      });
+    }
+    // Build a list with date headers
+    const out = [];
+    let lastDate = '';
+    for (const o of arr) {
+      const d = ymd(o.created_at);
+      if (d !== lastDate) {
+        out.push({ type: 'header', key: `h-${d}`, date: d });
+        lastDate = d;
+      }
+      out.push({ type: 'order', key: `o-${o.id}`, data: o });
+    }
+    return out;
+  }, [orders, getRangeDates]);
+
   const markAllRead = () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   };
+
+  const RangeChip = ({ label, value }) => (
+    <TouchableOpacity
+      style={[styles.chip, range === value && styles.chipActive]}
+      onPress={() => setRange(value)}
+    >
+      <Text style={[styles.chipText, range === value && styles.chipTextActive]}>
+        {label}
+      </Text>
+    </TouchableOpacity>
+  );
+
+  const renderItem = ({ item }) => {
+    if (item.type === 'header') {
+      return (
+        <View style={styles.dateHeader}>
+          <Text style={styles.dateHeaderText}>{item.date}</Text>
+        </View>
+      );
+    }
+
+    const o = item.data;
+    const addressText = o.address_text || o.address?.address_text || o.address || '';
+
+    return (
+      <View style={styles.card}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.heading}>Order #{o.id}</Text>
+          <Text style={styles.metaSmall}>
+            {new Date(o.created_at).toLocaleString()}
+          </Text>
+        </View>
+        {!!addressText && <Text style={styles.meta}>Deliver to: {addressText}</Text>}
+        <Text style={styles.meta}>Total: {formatPrice(o.total_price)}</Text>
+        <Text style={styles.meta}>Status: {o.status}</Text>
+
+        <View style={styles.items}>
+          {o.items?.length ? (
+            o.items.map((it) => {
+              const unit = Number(it.price ?? it.mrp ?? 0);
+              const line = unit * Number(it.quantity || 0);
+              return (
+                <View key={it.id} style={styles.itemRow}>
+                  <Text style={{ flex: 1 }}>
+                    {it.name} x {it.quantity}
+                  </Text>
+                  <Text>{formatPrice(line)}</Text>
+                </View>
+              );
+            })
+          ) : (
+            <Text style={styles.metaSmall}>No items</Text>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  const keyExtractor = (item) => item.key;
+
   const toggleExpand = (id) => {
     setNotifications((prev) =>
       prev.map((n) => (n.id === id ? { ...n, expanded: !n.expanded, read: true } : n))
@@ -103,22 +249,38 @@ export default function OrderHistoryScreen() {
 
   return (
     <View style={styles.container}>
-      {/* In-app notification tray (order updates) */}
+      {/* Top row: Title + bell with badge */}
+      <View style={styles.topRow}>
+        <Text style={styles.title}>My Orders</Text>
+        <TouchableOpacity
+          style={styles.bellWrap}
+          onPress={() => {
+            setTrayOpen((t) => !t);
+            markAllRead();
+          }}
+        >
+          <Ionicons name="notifications-outline" size={22} color={Colors.text} />
+          {unreadCount > 0 && (
+            <View style={styles.badge}>
+              <Text style={styles.badgeText}>
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </Text>
+            </View>
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {/* User in-app notification tray (status updates) */}
       {trayOpen && notifications.length > 0 && (
         <View style={styles.notifTray}>
           <View style={styles.notifHeader}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Ionicons name="chatbubbles" size={18} color={Colors.primary} />
+              <Ionicons name="notifications" size={18} color={Colors.primary} />
               <Text style={styles.notifHeaderTitle}>
-                Order updates ({notifications.length})
+                Updates ({notifications.length})
               </Text>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              {unreadCount > 0 && (
-                <Text style={[styles.notifHeaderAction, { opacity: 0.8 }]}>
-                  {unreadCount} new
-                </Text>
-              )}
               <TouchableOpacity onPress={markAllRead}>
                 <Text style={styles.notifHeaderAction}>Mark read</Text>
               </TouchableOpacity>
@@ -175,42 +337,47 @@ export default function OrderHistoryScreen() {
         </View>
       )}
 
-      <FlatList
-        data={orders}
-        keyExtractor={(i) => String(i.id)}
-        contentContainerStyle={{ padding: 12 }}
-        renderItem={({ item: o }) => (
-          <View style={styles.card}>
-            <Text style={styles.heading}>Order #{o.id}</Text>
-            <Text style={styles.meta}>
-              Status: <Text style={styles.status}>{o.status}</Text>
-            </Text>
-            <Text style={styles.meta}>
-              Total: <Text style={{ fontWeight: '700' }}>{formatPrice(o.total_price)}</Text>
-            </Text>
-            <Text style={styles.meta}>
-              Placed: {new Date(o.created_at).toLocaleString()}
-            </Text>
+      {/* Date filters */}
+      <View style={styles.filters}>
+        <RangeChip label="All" value="all" />
+        <RangeChip label="Today" value="today" />
+        <RangeChip label="Last 7 days" value="7d" />
+        <RangeChip label="This month" value="month" />
+        <RangeChip label="Custom" value="custom" />
+      </View>
 
-            {/* Products list */}
-            {Array.isArray(o.items) && o.items.length > 0 && (
-              <>
-                <Text style={styles.itemsHeader}>Products</Text>
-                <View style={styles.orderItems}>
-                  {o.items.map((it) => (
-                    <View key={`${o.id}-${it.id}`} style={styles.itemRow}>
-                      <Text style={{ flex: 1 }}>
-                        {it.name} x {it.quantity}
-                      </Text>
-                      <Text>{formatPrice(it.price)}</Text>
-                    </View>
-                  ))}
-                </View>
-              </>
-            )}
-          </View>
-        )}
-        ListEmptyComponent={<Text style={styles.empty}>No orders yet.</Text>}
+      {range === 'custom' && (
+        <View style={styles.customRow}>
+          <TextInput
+            placeholder="From (YYYY-MM-DD)"
+            style={styles.input}
+            value={from}
+            onChangeText={setFrom}
+            autoCapitalize="none"
+          />
+          <TextInput
+            placeholder="To (YYYY-MM-DD)"
+            style={styles.input}
+            value={to}
+            onChangeText={setTo}
+            autoCapitalize="none"
+          />
+          <TouchableOpacity style={styles.applyBtn} onPress={load}>
+            <Text style={styles.applyText}>Apply</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Orders list grouped by date */}
+      <FlatList
+        data={filtered}
+        keyExtractor={keyExtractor}
+        contentContainerStyle={{ padding: 12, paddingBottom: 18 }}
+        renderItem={renderItem}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={load} />
+        }
+        ListEmptyComponent={<Text style={styles.empty}>No orders</Text>}
       />
     </View>
   );
@@ -218,11 +385,33 @@ export default function OrderHistoryScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.bg },
+  topRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 6,
+    justifyContent: 'space-between',
+  },
+  title: { fontSize: 18, fontWeight: '800', color: Colors.text },
+  bellWrap: { padding: 6 },
+  badge: {
+    position: 'absolute',
+    right: 2,
+    top: 0,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    backgroundColor: '#ef4444',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeText: { color: '#fff', fontSize: 10, fontWeight: '800' },
 
-  // Notification tray (Five Star Mini Market vibe)
+  // Notification tray styles (same look & feel)
   notifTray: {
     marginHorizontal: 12,
-    marginTop: 12,
     marginBottom: 8,
     borderRadius: 12,
     borderWidth: 1,
@@ -248,23 +437,73 @@ const styles = StyleSheet.create({
   notifSub: { color: Colors.muted },
   notifItems: { paddingTop: 8, marginTop: 6, borderTopWidth: 1, borderColor: Colors.border },
 
+  filters: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+  },
+  chip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: '#fff',
+  },
+  chipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  chipText: { color: Colors.text, fontWeight: '600' },
+  chipTextActive: { color: '#fff' },
+
+  customRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+  },
+  input: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: 10,
+    backgroundColor: '#fff',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  applyBtn: {
+    backgroundColor: Colors.primary,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  applyText: { color: '#fff', fontWeight: '700' },
+
+  dateHeader: {
+    marginTop: 6,
+    marginBottom: 6,
+    paddingHorizontal: 6,
+    alignSelf: 'flex-start',
+    backgroundColor: '#e2e8f0',
+    borderRadius: 8,
+  },
+  dateHeaderText: { color: '#334155', fontWeight: '700', paddingVertical: 2, paddingHorizontal: 6 },
+
   card: {
     backgroundColor: '#fff',
-    padding: 14,
+    padding: 12,
     borderRadius: 12,
     borderWidth: 1,
     borderColor: Colors.border,
-    marginBottom: 10,
+    marginBottom: 12,
   },
-  heading: { fontSize: 16, fontWeight: '700', marginBottom: 6 },
-  meta: { color: Colors.muted, marginBottom: 2 },
-  status: { color: Colors.primaryDark, fontWeight: '700' },
-  empty: { textAlign: 'center', color: Colors.muted, marginTop: 24 },
-
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  heading: { fontSize: 16, fontWeight: '700' },
+  meta: { color: Colors.muted, marginBottom: 2 },
+  metaSmall: { color: Colors.muted, fontSize: 12 },
+  items: { paddingTop: 8, marginTop: 6, borderTopWidth: 1, borderColor: Colors.border },
   itemRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 },
 
-  // Items inside order cards
-  itemsHeader: { marginTop: 8, marginBottom: 4, color: Colors.text, fontWeight: '700' },
-  orderItems: { paddingTop: 4, borderTopWidth: 1, borderColor: Colors.border },
+  empty: { textAlign: 'center', color: Colors.muted, marginTop: 16 },
 });

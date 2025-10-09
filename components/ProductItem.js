@@ -1,6 +1,6 @@
 // components/ProductItem.js
 import React, { useContext, useMemo, useRef, useState, useEffect } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Dimensions, Modal } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Dimensions } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import {
@@ -17,13 +17,23 @@ const CARD_GAP = 12;
 const SCREEN_W = Dimensions.get('window').width;
 const CARD_WIDTH = (SCREEN_W - CARD_GAP * 3) / 2;
 
+// Derive a WebSocket URL from API base, fallback to localhost
+function makeWsUrl(path = '/ws/products') {
+  try {
+    const base = api?.defaults?.baseURL || '';
+    if (/^https:\/\//i.test(base)) return base.replace(/^https/i, 'wss') + path;
+    if (/^http:\/\//i.test(base)) return base.replace(/^http/i, 'ws') + path;
+  } catch {}
+  return 'ws://localhost:5000' + path; // adjust if needed
+}
+
 export default function ProductItem({
   product,
   variant = 'grid',             // 'grid' for Home, 'row' for Cart
-  qty: qtyOverride,               // if provided, we render passed qty (Cart)
-  onInc,                          // optional override handlers (Cart)
+  qty: qtyOverride,              // if provided, we render passed qty (Cart)
+  onInc,                         // optional override handlers (Cart)
   onDec,
-  showSubtotal = false,           // for cart rows show subtotal on right
+  showSubtotal = false,          // for cart rows show subtotal on right
 }) {
   const auth = useContext(AuthContext);
   const cartBadge = useContext(CartCountContext);
@@ -34,76 +44,52 @@ export default function ProductItem({
   const hasDiscount = mrp > 0 && price > 0 && price < mrp;
   const discountPct = hasDiscount ? Math.round(((mrp - price) / mrp) * 100) : 0;
 
-  // Use global map unless an explicit qty is passed (e.g., Cart)
+  // Client-known stock, live-updated via WebSocket and optimistically on cart ops
+  const [stock, setStock] = useState(Number(product.stock ?? 0));
+  useEffect(() => {
+    setStock(Number(product.stock ?? 0));
+  }, [product.stock]);
+
+  // Use global map unless an explicit qty is passed (e.g., Cart screen)
   const qtyFromGlobal = cartState.qtyByProductId[product.id] || 0;
   const qty = qtyOverride !== undefined ? qtyOverride : qtyFromGlobal;
 
   const [busy, setBusy] = useState(false);
   const cartItemIdRef = useRef(null);
 
+  // Only allow adding from Home if:
+  // - user logged in, not busy
+  // - item in stock
+  // - not already in cart (increase only from Cart page)
+  const canAdd = !!auth.token && !busy && stock > 0 && qty === 0;
+
   const lineSubtotal = useMemo(() => price * qty, [price, qty]);
 
-  // Snackbar states
-  const [snackVisible, setSnackVisible] = useState(false);
-  const [snackText, setSnackText] = useState('');
-  const [undoSeconds, setUndoSeconds] = useState(0);
-  const snackTimerRef = useRef(null);
-  const snackIntervalRef = useRef(null);
-  const pendingUndoRef = useRef(null); // holds async undo function
-
+  // WebSocket: subscribe to product stock updates
+  const wsRef = useRef(null);
   useEffect(() => {
+    const url = makeWsUrl(`/ws/products?ids=${encodeURIComponent(product.id)}`);
+    let ws;
+    try {
+      ws = new WebSocket(url);
+      wsRef.current = ws;
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data || '{}');
+          const pid = msg.id ?? msg.productId;
+          const newStock = Number(msg.stock);
+          if (pid === product.id && Number.isFinite(newStock)) {
+            setStock(Math.max(0, newStock));
+          }
+        } catch {}
+      };
+    } catch {}
     return () => {
-      // cleanup timers on unmount
-      if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
-      if (snackIntervalRef.current) clearInterval(snackIntervalRef.current);
+      try { wsRef.current?.close?.(); } catch {}
+      wsRef.current = null;
     };
-  }, []);
-
-  const openSnack = (text, onUndo) => {
-    // Clear any previous timers/snacks
-    if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
-    if (snackIntervalRef.current) clearInterval(snackIntervalRef.current);
-
-    setSnackText(text);
-    setSnackVisible(true);
-    setUndoSeconds(3);
-    pendingUndoRef.current = onUndo;
-
-    // Countdown display
-    snackIntervalRef.current = setInterval(() => {
-      setUndoSeconds((s) => {
-        if (s <= 1) {
-          clearInterval(snackIntervalRef.current);
-          snackIntervalRef.current = null;
-        }
-        return s - 1;
-      });
-    }, 1000);
-
-    // Auto-dismiss after 3 seconds
-    snackTimerRef.current = setTimeout(() => {
-      setSnackVisible(false);
-      pendingUndoRef.current = null;
-      if (snackIntervalRef.current) {
-        clearInterval(snackIntervalRef.current);
-        snackIntervalRef.current = null;
-      }
-    }, 3000);
-  };
-
-  const handleUndo = async () => {
-    if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
-    if (snackIntervalRef.current) clearInterval(snackIntervalRef.current);
-    setSnackVisible(false);
-
-    const fn = pendingUndoRef.current;
-    pendingUndoRef.current = null;
-    if (typeof fn === 'function') {
-      try {
-        await fn();
-      } catch {}
-    }
-  };
+  }, [product.id]);
 
   // Find cart item id once (if needed)
   const ensureCartItemId = async () => {
@@ -112,7 +98,6 @@ export default function ProductItem({
     const row = (data.items || []).find((it) => it.product_id === product.id);
     if (row) {
       cartItemIdRef.current = row.id;
-      // snapshot map too
       cartState.setCartSnapshot(data.items);
       return row.id;
     }
@@ -120,65 +105,54 @@ export default function ProductItem({
   };
 
   const internalInc = async () => {
-    if (!auth.token || busy || product.stock <= 0) return;
-    const prevQty = qty; // capture previous qty for UNDO
+    // allow only when not in cart, has stock
+    if (!canAdd) return;
+    const prevQty = qty;
     try {
       setBusy(true);
       await api.post('/cart/add', { product_id: product.id, quantity: 1 }, await authHeader());
+      // Optimistically adjust local cart qty + stock
       cartState.setQtyLocal(product.id, prevQty + 1);
+      setStock((s) => Math.max(0, s - 1));
       await cartBadge.refresh();
       if (!cartItemIdRef.current) await ensureCartItemId();
-
-      // Show snackbar with UNDO for 3 seconds
-      openSnack(`${product.name} added to cart`, async () => {
-        // Undo action: revert to previous quantity
-        try {
-          const id = cartItemIdRef.current || (await ensureCartItemId());
-          if (!id) return;
-          if (prevQty <= 0) {
-            // item was newly created; delete it
-            await api.delete(`/cart/item/${id}`, await authHeader());
-            cartState.setQtyLocal(product.id, 0);
-            cartItemIdRef.current = null;
-          } else {
-            // revert to prev quantity
-            await api.put(`/cart/item/${id}`, { quantity: prevQty }, await authHeader());
-            cartState.setQtyLocal(product.id, prevQty);
-          }
-          await cartBadge.refresh();
-        } catch {}
-      });
     } catch (e) {
-      // silent
+      // no-op
     } finally {
       setBusy(false);
     }
   };
 
   const internalDec = async () => {
+    // Only used in Cart row variant; keep as-is
     if (!auth.token || busy) return;
+    const prevQty = qty;
+    if (prevQty <= 0) return;
     try {
       setBusy(true);
       const id = await ensureCartItemId();
       if (!id) return;
-      if (qty <= 1) {
+
+      if (prevQty <= 1) {
         await api.delete(`/cart/item/${id}`, await authHeader());
         cartState.setQtyLocal(product.id, 0);
         cartItemIdRef.current = null;
+        setStock((s) => s + 1);
       } else {
-        await api.put(`/cart/item/${id}`, { quantity: qty - 1 }, await authHeader());
-        cartState.setQtyLocal(product.id, qty - 1);
+        await api.put(`/cart/item/${id}`, { quantity: prevQty - 1 }, await authHeader());
+        cartState.setQtyLocal(product.id, prevQty - 1);
+        setStock((s) => s + 1);
       }
       await cartBadge.refresh();
     } catch (e) {
-      // silent
+      // no-op
     } finally {
       setBusy(false);
     }
   };
 
   const handleAdd = async () => {
-    if (!auth.token || busy || product.stock <= 0) return;
+    if (!canAdd) return;
     await internalInc();
   };
 
@@ -204,23 +178,27 @@ export default function ProductItem({
           )}
         </View>
 
+        {/* No stock text; only show Add/In cart/Out of stock states */}
         {qty > 0 ? (
-          <View style={styles.stepper}>
-            <TouchableOpacity style={[styles.stepBtn, busy && { opacity: 0.6 }]} onPress={doDec} disabled={busy}>
-              <Ionicons name="remove" size={18} color="#fff" />
-            </TouchableOpacity>
-            <Text style={styles.qty}>{qty}</Text>
-            <TouchableOpacity style={[styles.stepBtn, busy && { opacity: 0.6 }]} onPress={doInc} disabled={busy}>
-              <Ionicons name="add" size={18} color="#fff" />
-            </TouchableOpacity>
+          <View style={{ marginTop: 8, alignItems: 'center' }}>
+            <View style={styles.inCartPill}>
+              <Ionicons name="checkmark-circle" size={16} color="#16a34a" />
+              <Text style={styles.inCartText}>In cart • Increase from Cart</Text>
+            </View>
           </View>
         ) : (
           <TouchableOpacity
-            style={[styles.addBtn, (!auth.token || busy || product.stock <= 0) && { opacity: 0.6 }]}
+            style={[
+              styles.addBtn,
+              (!auth.token || busy || stock <= 0) && { opacity: 0.6 },
+              stock <= 0 && { backgroundColor: '#e5e7eb' },
+            ]}
             onPress={handleAdd}
-            disabled={!auth.token || busy || product.stock <= 0}
+            disabled={!auth.token || busy || stock <= 0}
           >
-            <Text style={styles.addText}>{product.stock > 0 ? 'Add' : 'Out of stock'}</Text>
+            <Text style={[styles.addText, stock <= 0 && { color: Colors.muted }]}>
+              {stock > 0 ? 'Add to cart' : 'Out of stock'}
+            </Text>
           </TouchableOpacity>
         )}
       </View>
@@ -252,7 +230,11 @@ export default function ProductItem({
               <Ionicons name={qty > 1 ? 'remove' : 'trash-outline'} size={16} color={Colors.text} />
             </TouchableOpacity>
             <Text style={styles.qty}>{qty}</Text>
-            <TouchableOpacity style={[styles.stepMini, busy && { opacity: 0.6 }]} onPress={doInc} disabled={busy}>
+            <TouchableOpacity
+              style={[styles.stepMini, busy && { opacity: 0.6 }]}
+              onPress={doInc}
+              disabled={busy /* stock check handled by server for cart updates */}
+            >
               <Ionicons name="add" size={16} color={Colors.text} />
             </TouchableOpacity>
           </View>
@@ -265,19 +247,6 @@ export default function ProductItem({
   return (
     <View style={variant === 'grid' ? styles.card : styles.rowWrapper}>
       {variant === 'grid' ? GridBody : RowBody}
-
-      {/* Snackbar modal */}
-      <Modal transparent visible={snackVisible} animationType="fade">
-        <View style={styles.snackOverlay} pointerEvents="box-none">
-          <View style={styles.snackBar}>
-            <Ionicons name="checkmark-circle" size={18} color="#fff" style={{ marginRight: 8 }} />
-            <Text style={styles.snackText} numberOfLines={1}>{snackText}</Text>
-            <TouchableOpacity onPress={handleUndo} style={{ marginLeft: 12 }}>
-              <Text style={styles.snackAction}>UNDO{undoSeconds > 0 ? ` (${undoSeconds})` : ''}</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
@@ -306,34 +275,30 @@ const styles = StyleSheet.create({
   addBtn: { marginTop: 8, backgroundColor: Colors.primary, paddingVertical: 8, borderRadius: 10, alignItems: 'center' },
   addText: { color: '#fff', fontWeight: '700' },
 
+  inCartPill: {
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    backgroundColor: '#f0fdf4',
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#bbf7d0',
+  },
+  inCartText: { color: '#15803d', fontWeight: '700' },
+
   stepper: { marginTop: 8, flexDirection: 'row', alignItems: 'center', gap: 12 },
   stepBtn: { width: 32, height: 32, borderRadius: 8, backgroundColor: Colors.primary, alignItems: 'center', justifyContent: 'center' },
   qty: { minWidth: 18, textAlign: 'center', fontWeight: '800', color: Colors.text },
 
   // row (cart)
-  rowWrapper: { backgroundColor: '#fff', borderRadius: 12, borderWidth: 1, borderColor: Colors.border, marginHorizontal: 12, marginBottom: 10, padding: 12 },
+  rowWrapper: { backgroundColor: '#fff', borderRadius: 12, borderWidth: 1, borderColor: Colors.border, marginHorizontal: 12, marginBottom: 10, padding: 12, position: 'relative' },
   rowCard: { flexDirection: 'row', alignItems: 'center' },
   rowThumb: { width: 70, height: 70, borderRadius: 8, marginRight: 10, backgroundColor: '#f1f5f9' },
   rowBottom: { marginTop: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   stepMini: { width: 30, height: 30, borderRadius: 8, backgroundColor: Colors.border, alignItems: 'center', justifyContent: 'center' },
   subtotal: { color: Colors.text, fontWeight: '700' },
 
-  // Snackbar
-  snackOverlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-    padding: 16,
-    backgroundColor: 'transparent',
-  },
-  snackBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#111',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    elevation: 4,
-  },
-  snackText: { flex: 1, color: '#fff', fontWeight: '600' },
-  snackAction: { color: '#60a5fa', fontWeight: '800' },
+  // Non-blocking snackbar overlay removed (no snackbar now)
 });

@@ -1,12 +1,12 @@
 // screens/CartScreen.js
-import React, { useCallback, useContext, useRef, useState, useEffect } from 'react';
+import React, { useCallback, useContext, useState, useEffect } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, Alert,
-  Modal, Pressable, ActivityIndicator, AppState, Linking, Platform, ScrollView,
+  Modal, Pressable, ActivityIndicator, Platform, ScrollView,
 } from 'react-native';
 import { Image } from 'expo-image';
-import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
+import RazorpayCheckout from 'react-native-razorpay';
 import {
   AuthContext,
   CartCountContext,
@@ -16,54 +16,15 @@ import {
   formatPrice,
 } from '../config/config';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
-// Optional: only used to open intents; fallback to Linking if unavailable
-import * as IntentLauncher from 'expo-intent-launcher';
 
-const PAYEE_UPI_ID = 'chijaijayanth9896@okaxis';
+// Display info
 const PAYEE_NAME = 'Five Star Mini Mart';
 
-const VERIFY_INTERVAL_MS = 500;    // poll every 0.5s as requested
-const VERIFY_TIMEOUT_MS = 30000;   // stop after 30s
-
-const KNOWN_UPI_APPS = [
-  { key: 'gpay',   label: 'Google Pay', scheme: 'tez://upi/pay',       icon: 'logo-google' },
-  { key: 'phonepe',label: 'PhonePe',    scheme: 'phonepe://upi/pay',   icon: 'phone-portrait-outline' },
-  { key: 'paytm',  label: 'Paytm',      scheme: 'paytmmp://pay',       icon: 'card-outline' },
-  { key: 'bhim',   label: 'BHIM',       scheme: 'bhim://upi/pay',      icon: 'cash-outline' },
-  { key: 'amazon', label: 'Amazon Pay', scheme: 'amazonpay://upi',     icon: 'cart-outline' },
-  { key: 'cred',   label: 'CRED',       scheme: 'cred://upi/pay',      icon: 'diamond-outline' },
-];
-
-function buildUpiUri({ amount, tr, note }) {
-  const params = new URLSearchParams({
-    pa: PAYEE_UPI_ID,
-    pn: PAYEE_NAME,
-    am: String(amount),
-    cu: 'INR',
-    tn: note || 'Order payment',
-    tr: tr,
-  }).toString();
-  return `upi://pay?${params}`;
-}
 function productImageUrl(item) {
   const url = (item?.image_url || '').trim();
   if (url && /^https?:\/\//i.test(url)) return url;
   const keywords = encodeURIComponent((item?.name || 'grocery').toLowerCase().replace(/\s+/g, ','));
   return `https://source.unsplash.com/600x600/?${keywords}&sig=${item?.product_id || ''}`;
-}
-async function detectTxnFromClipboard() {
-  try {
-    const text = (await Clipboard.getStringAsync()) || '';
-    const tagHit = /(utr|txn|transaction)/i.test(text);
-    const idHit = text.match(/[A-Z0-9]{12,18}/i);
-    if ((tagHit || idHit) && idHit) return idHit[0];
-    return null;
-  } catch {
-    return null;
-  }
-}
-function sleep(ms) {
-  return new Promise((res) => setTimeout(res, ms));
 }
 
 export default function CartScreen() {
@@ -81,30 +42,22 @@ export default function CartScreen() {
 
   // Address state
   const [addresses, setAddresses] = useState([]);
-  const [selectedAddress, setSelectedAddress] = useState(null);
+   const [selectedAddress, setSelectedAddress] = useState(null);
   const [addressModal, setAddressModal] = useState(false);
 
   // Payment modal/state
   const [paymentModal, setPaymentModal] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('cod'); // 'cod' | 'upi'
 
-  // Invoice preview modal (billing format option)
+  // Invoice preview modal
   const [invoiceModal, setInvoiceModal] = useState(false);
 
-  // UPI apps discovery + flow
-  const [upiApps, setUpiApps] = useState([]);
-  const [scanningApps, setScanningApps] = useState(false);
-  const [paymentRef, setPaymentRef] = useState(null);
-  const [txnId, setTxnId] = useState(null);
-
-  // UPI flow tracking
-  const awaitingUpiRef = useRef(false);
-  const appStateRef = useRef(AppState.currentState);
-  const appStateSubRef = useRef(null);
-
-  // Verification overlay
+  // Verifying overlay
   const [verifying, setVerifying] = useState(false);
   const [verificationMsg, setVerificationMsg] = useState('Processing…');
+
+  // Success overlay (green tick)
+  const [successVisible, setSuccessVisible] = useState(false);
 
   // Suggestions
   const [popular, setPopular] = useState([]);
@@ -181,35 +134,6 @@ export default function CartScreen() {
     loadPopular(items);
   }, [items, loadPopular]);
 
-  useEffect(() => {
-    return () => {
-      appStateSubRef.current?.remove?.();
-    };
-  }, []);
-
-  // Discover installed UPI apps when payment modal opens
-  useEffect(() => {
-    if (paymentModal && paymentMethod === 'upi' && Platform.OS === 'android') {
-      (async () => {
-        try {
-          setScanningApps(true);
-          const found = [];
-          for (const app of KNOWN_UPI_APPS) {
-            try {
-              const ok = await Linking.canOpenURL(app.scheme);
-              if (ok) found.push(app);
-            } catch {}
-          }
-          // Always include generic handler as fallback
-          found.push({ key: 'generic', label: 'Other UPI App', scheme: 'upi://pay', icon: 'apps-outline' });
-          setUpiApps(found);
-        } finally {
-          setScanningApps(false);
-        }
-      })();
-    }
-  }, [paymentModal, paymentMethod]);
-
   const markUpdating = (id, on) => {
     setUpdatingIds((prev) => {
       const next = new Set(prev);
@@ -221,13 +145,12 @@ export default function CartScreen() {
 
   // Optimistic qty update
   const updateQty = async (ciId, newQty) => {
-    if (newQty < 1) return; // use removeItem for 0
+    if (newQty < 1) return;
     const prevItems = items;
     const idx = prevItems.findIndex((x) => x.id === ciId);
     if (idx === -1) return;
     const prev = prevItems[idx];
 
-    // Optimistic
     const nextItems = [...prevItems];
     nextItems[idx] = { ...prev, quantity: newQty };
     setItems(nextItems);
@@ -238,7 +161,6 @@ export default function CartScreen() {
       await api.put(`/cart/item/${ciId}`, { quantity: newQty }, await authHeader());
       cartCtx.refresh();
     } catch (e) {
-      // Revert on failure
       setItems(prevItems);
       recomputeBill(prevItems);
       Alert.alert('Error', e?.response?.data?.msg || 'Failed to update quantity');
@@ -268,7 +190,7 @@ export default function CartScreen() {
   const addSuggested = async (productId) => {
     try {
       await api.post('/cart/add', { product_id: productId, quantity: 1 }, await authHeader());
-      await loadCart(); // fetch id/mrp/price
+      await loadCart();
       cartCtx.refresh();
     } catch (e) {}
   };
@@ -294,164 +216,100 @@ export default function CartScreen() {
     setPaymentModal(true);
   };
 
-  // Place order (supports COD or verified UPI)
-  const placeOrder = async ({ method, tr, txnId: txn } = { method: 'cod' }) => {
+  // COD order
+  const placeOrder = async ({ method } = { method: 'cod' }) => {
     try {
       setVerifying(true);
       setVerificationMsg('Placing order…');
 
       const payload = {
         address_id: selectedAddress,
-        payment: { method, tr: tr || null, txn_id: txn || null },
+        payment_method: method,
       };
 
       await api.post('/cart/checkout', payload, await authHeader());
 
       setPaymentModal(false);
       setVerifying(false);
-      awaitingUpiRef.current = false;
-      setPaymentRef(null);
-      setTxnId(null);
 
       await loadCart();
       cartCtx.refresh();
-      Alert.alert('Order placed', 'Your order has been placed successfully.');
+
+      // Green tick success overlay
+      setSuccessVisible(true);
+      setTimeout(() => setSuccessVisible(false), 1600);
     } catch (e) {
       setVerifying(false);
-      awaitingUpiRef.current = false;
       Alert.alert('Error', e?.response?.data?.msg || 'Failed to place order');
     }
   };
 
-  // Verification flow (server-based, every 500ms; fallback to clipboard)
-  const verifyPayment = async (tr) => {
-    if (!tr) return;
-    setVerificationMsg('Verifying UPI payment…');
+  // Razorpay payment (UPI via Razorpay Checkout)
+  const startRazorpayPayment = async () => {
+    setPaymentModal(false);
     setVerifying(true);
-
-    const start = Date.now();
-    let success = false;
-    let foundTxn = null;
-
-    while (Date.now() - start < VERIFY_TIMEOUT_MS) {
-      try {
-        const { data } = await api.get(
-          `/payments/verify-upi?tr=${encodeURIComponent(tr)}`,
-          await authHeader()
-        );
-        const st = (data?.status || '').toLowerCase();
-        if (st === 'success') {
-          foundTxn = data?.txnId || data?.txn_id || null;
-          success = true;
-          break;
-        }
-        if (st === 'failed') {
-          break;
-        }
-        // else pending -> continue
-      } catch {
-        // ignore, try fallback below and continue
-      }
-
-      // Best-effort fallback: try to read UTR
-      const utr = await detectTxnFromClipboard();
-      if (utr) {
-        foundTxn = utr;
-        // Let server confirm next loop; do not auto-success without server if available
-      }
-
-      await sleep(VERIFY_INTERVAL_MS);
-    }
-
-    if (success) {
-      setTxnId(foundTxn);
-      // Auto-place order
-      await placeOrder({ method: 'upi', tr, txnId: foundTxn || tr });
-      return;
-    }
-
-    setVerifying(false);
-    awaitingUpiRef.current = false;
-    setPaymentModal(true);
-    Alert.alert(
-      'Payment not completed',
-      'We could not verify your UPI payment. You can try again or choose Cash on Delivery.'
-    );
-  };
-
-  // App foreground listener to trigger verification after returning from UPI app
-  const handleAppStateChange = async (nextState) => {
-    if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
-      if (awaitingUpiRef.current && paymentRef) {
-        // Start verification immediately on return
-        verifyPayment(paymentRef);
-      }
-    }
-    appStateRef.current = nextState;
-  };
-
-  const startUpiPayment = async (app) => {
-    if (Platform.OS !== 'android') {
-      Alert.alert('UPI unsupported', 'UPI apps are available on Android.');
-      return;
-    }
-    const appObj = upiApps.find((a) => a.key === app) || upiApps.find((a) => a.key === 'generic');
-    if (!appObj) {
-      Alert.alert('No UPI app found', 'Please install a UPI app or choose COD.');
-      return;
-    }
-
-    const ref = `FSM-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)
-      .toString()
-      .padStart(4, '0')}`;
-    setPaymentRef(ref);
-
-    const upiUri = buildUpiUri({ amount: totalPayable, tr: ref, note: `Order payment (${ref})` });
-    const target = appObj.scheme === 'upi://pay'
-      ? upiUri
-      : upiUri.replace('upi://pay', appObj.scheme);
+    setVerificationMsg('Creating payment…');
 
     try {
-      const canOpen = await Linking.canOpenURL(target);
-      const urlToOpen = canOpen ? target : upiUri;
+      // 1) Create Razorpay order on server
+      const { data } = await api.post(
+        '/cart/razorpay/create',
+        { address_id: selectedAddress },
+        await authHeader()
+      );
 
-      awaitingUpiRef.current = true;
-      setPaymentModal(false);
-      setVerificationMsg('Waiting for UPI app…');
+      // 2) Open Razorpay Checkout
+      setVerificationMsg('Opening Razorpay…');
 
-      appStateSubRef.current?.remove?.();
-      appStateSubRef.current = AppState.addEventListener('change', handleAppStateChange);
+      const options = {
+        key: data.key_id,
+        amount: String(data.amount), // in paise
+        currency: data.currency || 'INR',
+        name: PAYEE_NAME,
+        description: 'Order payment',
+        order_id: data.order_id,
+        prefill: {
+          name: data.prefill?.name || '',
+          email: data.prefill?.email || '',
+          contact: data.prefill?.contact || '',
+        },
+        theme: { color: Colors.primary },
+        retry: { enabled: true, max_count: 1 },
+      };
 
-      // Try IntentLauncher; fallback to Linking
-      if (Platform.OS === 'android' && IntentLauncher?.startActivityAsync) {
-        try {
-          await IntentLauncher.startActivityAsync(IntentLauncher.ActivityAction.VIEW, { data: urlToOpen });
-        } catch {
-          await Linking.openURL(urlToOpen);
-        }
-      } else {
-        await Linking.openURL(urlToOpen);
-      }
+      const result = await RazorpayCheckout.open(options);
+      // 3) Verify on server and place order
+      setVerificationMsg('Verifying payment…');
 
-      // Safety net: if user returns immediately, verification will begin via app state.
-      // If they never left, bump modal back after a small delay so they can retry.
-      setTimeout(async () => {
-        if (awaitingUpiRef.current && appStateRef.current === 'active' && paymentRef === ref) {
-          // Begin verification anyway
-          verifyPayment(ref);
-        }
-      }, 2000);
-    } catch (e) {
-      awaitingUpiRef.current = false;
+      await api.post(
+        '/cart/razorpay/verify',
+        {
+          address_id: selectedAddress,
+          razorpay_order_id: result.razorpay_order_id,
+          razorpay_payment_id: result.razorpay_payment_id,
+          razorpay_signature: result.razorpay_signature,
+        },
+        await authHeader()
+      );
+
       setVerifying(false);
-      appStateSubRef.current?.remove?.();
-      Alert.alert('Error', 'Could not open the selected UPI app.');
-    }
-  };
 
-  const copyUpiId = async () => {
-    await Clipboard.setStringAsync(PAYEE_UPI_ID);
-    Alert.alert('UPI ID copied', 'UPI ID copied to clipboard.');
+      await loadCart();
+      cartCtx.refresh();
+
+      // Green tick success overlay
+      setSuccessVisible(true);
+      setTimeout(() => setSuccessVisible(false), 1600);
+    } catch (e) {
+      setVerifying(false);
+      setPaymentModal(true);
+      const msg =
+        e?.description ||
+        e?.error?.description ||
+        e?.response?.data?.msg ||
+        (typeof e === 'string' ? e : 'Payment cancelled or failed');
+      Alert.alert('Payment', msg);
+    }
   };
 
   const renderItem = ({ item }) => {
@@ -461,7 +319,6 @@ export default function CartScreen() {
     const discountPct = hasDiscount ? Math.round(((mrp - price) / mrp) * 100) : 0;
 
     const lineTotal = price * item.quantity;
-
     const updating = updatingIds.has(item.id);
 
     return (
@@ -506,7 +363,7 @@ export default function CartScreen() {
 
   const renderPopularCard = ({ item }) => (
     <View style={styles.suggCard}>
-      <Image source={{ uri: item.image_url }} style={styles.suggImg} contentFit="cover" />
+      <Image source={{ uri: productImageUrl(item) }} style={styles.suggImg} contentFit="cover" />
       <Text style={styles.suggName} numberOfLines={1}>{item.name}</Text>
       {!!item.details && <Text style={styles.suggDetails} numberOfLines={1}>{item.details}</Text>}
       <View style={styles.suggRow}>
@@ -695,7 +552,7 @@ export default function CartScreen() {
               onPress={() => setPaymentMethod('upi')}
             >
               <Text style={[styles.radioText, paymentMethod === 'upi' && styles.radioTextActive]}>
-                UPI (GPay/PhonePe/Paytm…)
+                UPI (Razorpay)
               </Text>
             </TouchableOpacity>
           </View>
@@ -703,38 +560,14 @@ export default function CartScreen() {
           {paymentMethod === 'upi' ? (
             <>
               <Text style={{ color: Colors.muted, marginBottom: 8 }}>
-                Pay {formatPrice(totalPayable)} to {PAYEE_UPI_ID}
+                Pay {formatPrice(totalPayable)} securely with Razorpay UPI.
               </Text>
-
-              {Platform.OS === 'android' ? (
-                <>
-                  {scanningApps ? (
-                    <ActivityIndicator color={Colors.primary} />
-                  ) : (
-                    <View style={styles.upiGrid}>
-                      {upiApps.map((app) => (
-                        <TouchableOpacity key={app.key} style={styles.upiBtn} onPress={() => startUpiPayment(app.key)}>
-                          <Ionicons name={app.icon} size={18} color="#fff" />
-                          <Text style={styles.appBtnText}>{app.label}</Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
-                  )}
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 }}>
-                    <TouchableOpacity onPress={copyUpiId}>
-                      <Text style={{ color: Colors.primary, fontWeight: '700' }}>Copy UPI ID</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity onPress={() => setPaymentMethod('cod')}>
-                      <Text style={{ color: Colors.muted }}>Use COD instead</Text>
-                    </TouchableOpacity>
-                  </View>
-                  <Text style={[styles.metaSmall, { marginTop: 6 }]}>
-                    We auto-verify your payment securely within seconds before placing your order.
-                  </Text>
-                </>
-              ) : (
-                <Text style={styles.metaSmall}>UPI apps are available on Android. Please choose COD.</Text>
-              )}
+              <TouchableOpacity style={styles.confirmBtn} onPress={startRazorpayPayment}>
+                <Text style={{ color: '#fff', fontWeight: '700' }}>Pay with UPI</Text>
+              </TouchableOpacity>
+              <Text style={[styles.metaSmall, { marginTop: 6 }]}>
+                You’ll be redirected to Razorpay and your UPI app to complete payment.
+              </Text>
             </>
           ) : (
             <Text style={styles.metaSmall}>COD: Pay at delivery. Order will be placed immediately.</Text>
@@ -752,16 +585,15 @@ export default function CartScreen() {
                 <Text style={{ color: '#fff', fontWeight: '700' }}>Place Order</Text>
               </TouchableOpacity>
             ) : (
-              // For UPI we auto-place after verification; no manual place button
               <View style={[styles.confirmBtn, { backgroundColor: Colors.border }]}>
-                <Text style={{ color: Colors.muted, fontWeight: '700' }}>Complete in UPI app</Text>
+                <Text style={{ color: Colors.muted, fontWeight: '700' }}>Complete Payment</Text>
               </View>
             )}
           </View>
         </View>
       </Modal>
 
-      {/* Invoice preview (billing format) */}
+      {/* Invoice preview */}
       <Modal visible={invoiceModal} transparent animationType="slide">
         <Pressable style={styles.modalBackdrop} onPress={() => setInvoiceModal(false)} />
         <View style={styles.modalCard}>
@@ -807,6 +639,20 @@ export default function CartScreen() {
             <ActivityIndicator color={Colors.primary} size="large" />
             <Text style={{ marginTop: 10, fontWeight: '700', color: Colors.text }}>{verificationMsg}</Text>
             <Text style={{ marginTop: 4, color: Colors.muted, fontSize: 12 }}>Please don’t close the app</Text>
+          </View>
+        </View>
+      )}
+
+      {/* Success overlay (green tick) */}
+      {successVisible && (
+        <View style={styles.successWrap}>
+          <View style={styles.successCard}>
+            <Ionicons name="checkmark-circle" size={84} color="#22c55e" />
+            <Text style={styles.successTitle}>Order placed!</Text>
+            <Text style={styles.successSub}>Thank you for shopping with {PAYEE_NAME}</Text>
+            <TouchableOpacity style={styles.successBtn} onPress={() => setSuccessVisible(false)}>
+              <Text style={{ color: '#fff', fontWeight: '700' }}>Done</Text>
+            </TouchableOpacity>
           </View>
         </View>
       )}
@@ -916,9 +762,6 @@ const styles = StyleSheet.create({
   radioText: { color: Colors.text, fontWeight: '600' },
   radioTextActive: { color: Colors.primary },
 
-  upiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  upiBtn: { flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.primary, paddingHorizontal: 10, paddingVertical: 10, borderRadius: 10 },
-
   confirmBtn: { backgroundColor: Colors.primary, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8 },
 
   // Invoice preview
@@ -931,4 +774,14 @@ const styles = StyleSheet.create({
   // Verifying overlay
   verifyingWrap: { ...StyleSheet.absoluteFillObject, backgroundColor: '#00000033', alignItems: 'center', justifyContent: 'center' },
   verifyingCard: { backgroundColor: '#fff', padding: 16, borderRadius: 12, minWidth: 220, alignItems: 'center', borderWidth: 1, borderColor: Colors.border },
+
+  // Success overlay
+  successWrap: { ...StyleSheet.absoluteFillObject, backgroundColor: '#00000055', alignItems: 'center', justifyContent: 'center' },
+  successCard: {
+    backgroundColor: '#fff', padding: 18, borderRadius: 16, minWidth: 260, alignItems: 'center',
+    borderWidth: 1, borderColor: Colors.border,
+  },
+  successTitle: { marginTop: 10, fontSize: 18, fontWeight: '800', color: Colors.text },
+  successSub: { marginTop: 4, color: Colors.muted, fontSize: 12 },
+  successBtn: { marginTop: 12, backgroundColor: Colors.primary, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10 },
 });

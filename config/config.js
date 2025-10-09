@@ -6,11 +6,11 @@ import React from 'react';
 
 // Set your backend URL here for Expo Go on a real device (same Wi‑Fi)
 // Example: http://192.168.1.23:5000
-const HARDCODED_HOST = 'http://54.243.111.184:5000';
+const HARDCODED_HOST = 'https://54.243.111.184:5000';
 
 // Emulator defaults (used if HARDCODED_HOST is empty string '')
 const DEFAULT_HOST =
-  Platform.OS === 'android' ? 'http://10.0.2.2:5000' : 'http://localhost:5000';
+  Platform.OS === 'android' ? 'https://10.0.2.2:5000' : 'https://localhost:5000';
 
 // Final API base
 export const API_URL = HARDCODED_HOST || DEFAULT_HOST;
